@@ -7,8 +7,8 @@
 
 use futures_util::TryStreamExt;
 use spelaion_driver_api::{
-    ConnectParams, Connection, Driver, DriverError, ExecEvent, ExecOptions, ObjectKind,
-    SchemaObjectKind, ServerObjectKind,
+    ConnectParams, Connection, DependencyKind, Driver, DriverError, ExecEvent, ExecOptions,
+    ObjectKind, SchemaObjectKind, ServerObjectKind,
 };
 use spelaion_driver_postgres::PostgresDriver;
 
@@ -101,6 +101,32 @@ async fn the_explorer_reads_cockroachdbs_catalog() {
                 .iter()
                 .any(|o| o.kind == ServerObjectKind::Role && o.name == "root")
         );
+        // A relation's details (SpelaionDB's SDB-393): what CockroachDB records is told.
+        let properties = conn.object_properties("public", &parent).await?;
+        assert!(
+            properties
+                .iter()
+                .any(|p| p.name == "owner" && p.value == "root"),
+            "{properties:?}"
+        );
+        assert_eq!(conn.table_partitions("public", &parent).await?, None);
+        let told = conn
+            .object_dependencies("public", &parent)
+            .await?
+            .expect("CockroachDB records them");
+        let used_by: Vec<_> = told
+            .used_by
+            .iter()
+            .map(|d| (d.kind, d.name.as_str()))
+            .collect();
+        assert_eq!(
+            used_by,
+            [
+                (DependencyKind::View, view.as_str()),
+                (DependencyKind::ForeignKey, child.as_str())
+            ]
+        );
+        assert!(conn.object_dependencies("public", "nope").await.is_err());
         Ok::<_, DriverError>(())
     };
     let result = checks.await;

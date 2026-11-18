@@ -87,6 +87,10 @@ async fn the_explorer_reads_cratedbs_catalog() {
         let all = conn.list_columns("doc").await?;
         assert!(all.iter().any(|c| c.table == table && c.name == "name"));
         assert!(conn.list_referencing_keys("doc", &table).await?.is_empty());
+        // Its catalog keeps none of a relation's details: not told, never shown as nothing.
+        assert!(conn.object_properties("doc", &table).await?.is_empty());
+        assert_eq!(conn.table_partitions("doc", &table).await?, None);
+        assert_eq!(conn.object_dependencies("doc", &view).await?, None);
         // Its user functions, from `information_schema.routines`, with their arguments.
         let schema_objects = conn.list_schema_objects("doc").await?;
         let udf = schema_objects
