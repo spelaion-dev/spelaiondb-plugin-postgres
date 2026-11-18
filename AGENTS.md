@@ -15,7 +15,9 @@ says only what is different in this repository.
   (ADR-022 there): this plugin does the handshake and verifies against `host`. Column origins
   (ADR-052 there) are resolved in the catalog when asked. Imports go through `COPY … FROM
   STDIN`. The explorer's objects are in `objects.rs` and `introspect.rs`; `ddl.rs` writes
-  definitions.
+  definitions. `details.rs` reads a relation's properties, partitions and dependencies
+  (SpelaionDB's SDB-393): told on PostgreSQL and CockroachDB, and "not told" on the servers
+  whose catalog lacks them, never an empty list.
 - `src/bin/spelaiondb-plugin-postgres.rs`: the program. It hands the driver to
   `spelaion_plugin_sdk::run` and nothing else.
 - Behind a pooler in transaction mode (the core's option `pooler = transaction`), the

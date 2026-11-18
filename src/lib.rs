@@ -6,6 +6,7 @@
 
 mod ddl;
 mod decode;
+mod details;
 mod execution;
 mod greptime;
 use spelaion_dialect::postgres as dialect;
@@ -21,10 +22,11 @@ use arrow::array::RecordBatch;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use spelaion_driver_api::{
-    CancelHandle, Capabilities, Cell, ColumnMeta, ColumnOrigin, ConnectParams, Connection, Dialect,
-    Driver, DriverError, EventStream, ExecEvent, ExecOptions, InsertTarget, KeepAlive, LikeFilter,
-    NameFilter, Notice, ObjectInfo, ReferencingKey, Result, ResultSchema, SchemaColumn, SchemaInfo,
-    SchemaObject, ServerObject, TableInfo, TextRows, TransactionState,
+    CancelHandle, Capabilities, Cell, ColumnMeta, ColumnOrigin, ConnectParams, Connection,
+    Dependencies, Dialect, Driver, DriverError, EventStream, ExecEvent, ExecOptions, InsertTarget,
+    KeepAlive, LikeFilter, NameFilter, Notice, ObjectInfo, ObjectProperty, Partitioning,
+    ReferencingKey, Result, ResultSchema, SchemaColumn, SchemaInfo, SchemaObject, ServerObject,
+    TableInfo, TextRows, TransactionState,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, Type};
@@ -521,6 +523,21 @@ impl Connection for PgConnection {
     async fn relation_definition(&self, schema: &str, name: &str) -> Result<String> {
         let _permit = self.lock_sql().await?;
         ddl::relation_definition(&self.client, self.catalog().await?, schema, name).await
+    }
+
+    async fn object_properties(&self, schema: &str, name: &str) -> Result<Vec<ObjectProperty>> {
+        let _permit = self.lock_sql().await?;
+        details::properties(&self.client, self.catalog().await?, schema, name).await
+    }
+
+    async fn table_partitions(&self, schema: &str, name: &str) -> Result<Option<Partitioning>> {
+        let _permit = self.lock_sql().await?;
+        details::partitions(&self.client, self.catalog().await?, schema, name).await
+    }
+
+    async fn object_dependencies(&self, schema: &str, name: &str) -> Result<Option<Dependencies>> {
+        let _permit = self.lock_sql().await?;
+        details::dependencies(&self.client, self.catalog().await?, schema, name).await
     }
 
     async fn procedure_call(&self, object: &SchemaObject) -> Result<String> {

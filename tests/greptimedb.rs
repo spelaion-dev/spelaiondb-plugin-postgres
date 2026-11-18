@@ -136,6 +136,10 @@ async fn the_explorer_reads_greptimedbs_catalog() {
 
         assert_eq!(conn.list_columns(&db).await?.len(), 2 + 4 + 2);
         assert!(conn.list_referencing_keys(&db, "cpu").await?.is_empty());
+        // Its catalog keeps none of a relation's details: not told, never shown as nothing.
+        assert!(conn.object_properties(&db, "cpu").await?.is_empty());
+        assert_eq!(conn.table_partitions(&db, "cpu").await?, None);
+        assert_eq!(conn.object_dependencies(&db, "busy").await?, None);
         assert!(conn.list_schema_objects(&db).await?.is_empty());
         assert!(conn.list_server_objects().await?.is_empty());
         let ddl = conn.relation_definition(&db, "cpu").await?;
