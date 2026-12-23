@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, Row};
 
-use crate::map_error;
+use crate::{greptime, map_error};
 
 /// `like` as SQL over `column`, its patterns appended to `params` as `$n` after `before`
 /// other parameters (ADR-025).
@@ -54,7 +54,15 @@ pub async fn list_databases(client: &Client) -> Result<Vec<String>> {
     Ok(rows.iter().map(|r| r.get(0)).collect())
 }
 
-pub async fn list_schemas(client: &Client, like: &LikeFilter) -> Result<Vec<SchemaInfo>> {
+pub async fn list_schemas(
+    client: &Client,
+    catalog: Catalog,
+    like: &LikeFilter,
+) -> Result<Vec<SchemaInfo>> {
+    match catalog {
+        Catalog::GreptimeDb => return greptime::list_schemas(client).await,
+        Catalog::PostgreSql | Catalog::RisingWave | Catalog::Materialize | Catalog::CrateDb => {}
+    }
     let mut patterns = Vec::new();
     let narrow = like_sql(like, "nspname::text", &mut patterns, 0);
     let sql = format!(
@@ -94,11 +102,15 @@ pub enum Catalog {
     /// foreign keys, no `pg_get_indexdef`, `pg_trigger` or `pg_extension`; user functions are
     /// in `information_schema.routines`; a table's definition is `SHOW CREATE TABLE`'s.
     CrateDb,
+    /// GreptimeDB (SpelaionDB's SDB-752): everything comes from `information_schema`
+    /// (`greptime.rs`).
+    GreptimeDb,
 }
 
 impl Catalog {
     /// From `select version()`: RisingWave and Materialize name themselves after PostgreSQL's
-    /// version (`PostgreSQL 9.5 on … (Materialize 26.50.1)`); CrateDB's starts with its name.
+    /// version (`PostgreSQL 9.5 on … (Materialize 26.50.1)`), and so does GreptimeDB
+    /// (`PostgreSQL 16.3 GreptimeDB 1.3.1`); CrateDB's starts with its name.
     pub fn from_version(version: &str) -> Self {
         if version.starts_with("CrateDB") {
             Catalog::CrateDb
@@ -106,6 +118,8 @@ impl Catalog {
             Catalog::RisingWave
         } else if version.contains("(Materialize ") {
             Catalog::Materialize
+        } else if version.contains(" GreptimeDB ") {
+            Catalog::GreptimeDb
         } else {
             Catalog::PostgreSql
         }
@@ -122,7 +136,7 @@ pub(crate) const RELATION: &str = "(select c.oid from pg_class c \
 fn objects_sql(catalog: Catalog) -> String {
     let estimate = match catalog {
         // Materialize and CrateDB keep `reltuples` at -1 for tables: no estimate either.
-        Catalog::PostgreSql | Catalog::Materialize | Catalog::CrateDb => {
+        Catalog::PostgreSql | Catalog::Materialize | Catalog::CrateDb | Catalog::GreptimeDb => {
             "case when c.reltuples < 0 then null else c.reltuples::int8 end"
         }
         Catalog::RisingWave => "null::int8",
@@ -160,6 +174,10 @@ pub async fn list_objects(
     schema: &str,
     like: &LikeFilter,
 ) -> Result<Vec<ObjectInfo>> {
+    match catalog {
+        Catalog::GreptimeDb => return greptime::list_objects(client, schema).await,
+        Catalog::PostgreSql | Catalog::RisingWave | Catalog::Materialize | Catalog::CrateDb => {}
+    }
     let mut patterns = Vec::new();
     let narrow = like_sql(like, "c.relname::text", &mut patterns, 1);
     // Partitions are skipped: they will appear under their parent table. `is not true`, not
@@ -176,7 +194,15 @@ pub async fn list_objects(
 }
 
 /// Every column of the schema's relations (partitions left out, as in `list_objects`).
-pub async fn list_columns(client: &Client, schema: &str) -> Result<Vec<SchemaColumn>> {
+pub async fn list_columns(
+    client: &Client,
+    catalog: Catalog,
+    schema: &str,
+) -> Result<Vec<SchemaColumn>> {
+    match catalog {
+        Catalog::GreptimeDb => return greptime::list_columns(client, schema).await,
+        Catalog::PostgreSql | Catalog::RisingWave | Catalog::Materialize | Catalog::CrateDb => {}
+    }
     let rows = client
         .query(
             "select c.relname::text, a.attname::text, format_type(a.atttypid, a.atttypmod)
@@ -206,6 +232,10 @@ pub async fn describe_table(
     schema: &str,
     name: &str,
 ) -> Result<TableInfo> {
+    match catalog {
+        Catalog::GreptimeDb => return greptime::describe_table(client, schema, name).await,
+        Catalog::PostgreSql | Catalog::RisingWave | Catalog::Materialize | Catalog::CrateDb => {}
+    }
     let sql = format!(
         "{} and n.nspname = $1 and c.relname = $2",
         objects_sql(catalog)
@@ -250,7 +280,7 @@ pub async fn describe_table(
                 constraints,
             });
         }
-        Catalog::PostgreSql | Catalog::RisingWave | Catalog::Materialize => {}
+        Catalog::PostgreSql | Catalog::RisingWave | Catalog::Materialize | Catalog::GreptimeDb => {}
     }
 
     // From the primary key's constraint, whose columns are in key order: RisingWave has no
@@ -416,8 +446,8 @@ fn schema_tables(rel: &str) -> String {
 /// Every table of `schema`, each exactly as [`describe_table`] describes it, in five catalog
 /// queries instead of six per table (SpelaionDB's SDB-220): the same queries over the whole
 /// schema, each row starting with its table's name, read with the same row readers. Only on
-/// PostgreSQL's own catalog: on the servers that speak its protocol `None`, and the core
-/// describes each table as before.
+/// PostgreSQL's own catalog, and on GreptimeDB with its own queries: on the other servers that
+/// speak the protocol `None`, and the core describes each table as before.
 pub async fn describe_tables(
     client: &Client,
     catalog: Catalog,
@@ -425,6 +455,7 @@ pub async fn describe_tables(
 ) -> Result<Option<Vec<TableInfo>>> {
     match catalog {
         Catalog::PostgreSql => {}
+        Catalog::GreptimeDb => return greptime::describe_tables(client, schema).await.map(Some),
         Catalog::RisingWave | Catalog::Materialize | Catalog::CrateDb => return Ok(None),
     }
     let tables = schema_tables("c");
@@ -627,7 +658,8 @@ async fn crate_keys(
 }
 
 /// The foreign keys pointing to `schema.name`. Those of partitions are left out: they are
-/// copies of their parent table's key, which is listed. CrateDB has no foreign keys.
+/// copies of their parent table's key, which is listed. CrateDB and
+/// GreptimeDB have no foreign keys.
 pub async fn list_referencing_keys(
     client: &Client,
     catalog: Catalog,
@@ -635,7 +667,7 @@ pub async fn list_referencing_keys(
     name: &str,
 ) -> Result<Vec<ReferencingKey>> {
     match catalog {
-        Catalog::CrateDb => return Ok(Vec::new()),
+        Catalog::CrateDb | Catalog::GreptimeDb => return Ok(Vec::new()),
         Catalog::PostgreSql | Catalog::RisingWave | Catalog::Materialize => {}
     }
     let rows = client

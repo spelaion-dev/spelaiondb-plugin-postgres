@@ -27,7 +27,9 @@ says only what is different in this repository.
   CrateDB's need other queries (`introspect::Catalog`, read from `version()` the first time
   the explorer asks; `tests/risingwave.rs`, `tests/materialize.rs` and `tests/cratedb.rs`, with
   `SPELAION_TEST_RISINGWAVE`, `SPELAION_TEST_MATERIALIZE` and `SPELAION_TEST_CRATEDB`, not in
-  CI: their images are large). Whether a server keeps transactions is SpelaionDB's core's to
+  CI: their images are large). GreptimeDB's is read from `information_schema` alone
+  (`greptime.rs`; `tests/greptimedb.rs`, in CI): its `pg_catalog` has no keys or time indexes.
+  A row there is its primary key and its time index together. Whether a server keeps transactions is SpelaionDB's core's to
   decide from the server it reached: the driver still says `transactions: true`.
   No query reads an oid back to send it again: they find a relation by its schema and name.
   `list_databases` answers the databases the user may open (accepting connections, not a
@@ -37,8 +39,8 @@ says only what is different in this repository.
   `describe_tables` (protocol 1.4, SpelaionDB's SDB-220) is every table of a schema in five
   catalog queries, read with the same row readers as `describe_table` so the two cannot differ
   (`tests/postgres.rs` compares them table by table, and so does SpelaionDB's conformance set);
-  on PostgreSQL's own catalog only: RisingWave, Materialize and CrateDB answer `None`, and the
-  core describes each table.
+  on PostgreSQL's own catalog and, with its own queries, GreptimeDB: RisingWave, Materialize
+  and CrateDB answer `None`, and the core describes each table.
   Materialize's sinks, connections and secrets (schema objects) and clusters and replicas
   (server objects) are protocol 1.3's kinds (SpelaionDB's ADR-082), read from `mz_catalog`; a
   secret's value is never read and it has no definition. The sink part of

@@ -28,6 +28,8 @@ pub async fn list_schema_objects(
 ) -> Result<Vec<SchemaObject>> {
     match catalog {
         Catalog::CrateDb => return crate_functions(client, schema, like).await,
+        // It has flows and pipelines, which are none of the kinds listed here.
+        Catalog::GreptimeDb => return Ok(Vec::new()),
         Catalog::PostgreSql | Catalog::RisingWave | Catalog::Materialize => {}
     }
     let mut patterns = Vec::new();
@@ -46,7 +48,9 @@ pub async fn list_schema_objects(
              union all ",
             not_owned("pg_proc", "p.oid")
         ),
-        Catalog::RisingWave | Catalog::Materialize | Catalog::CrateDb => String::new(),
+        Catalog::RisingWave | Catalog::Materialize | Catalog::CrateDb | Catalog::GreptimeDb => {
+            String::new()
+        }
     };
     let sql = format!(
         "select * from ({routines}\
@@ -106,7 +110,7 @@ pub async fn list_schema_objects(
             objects.extend(materialize_schema_objects(client, schema, like).await?);
             objects.sort_by(|a, b| a.name.cmp(&b.name));
         }
-        Catalog::PostgreSql | Catalog::RisingWave | Catalog::CrateDb => {}
+        Catalog::PostgreSql | Catalog::RisingWave | Catalog::CrateDb | Catalog::GreptimeDb => {}
     }
     Ok(objects)
 }
@@ -189,6 +193,8 @@ const CRATE_SERVER_OBJECTS_SQL: &str = "select rolname::text, 'role', \
 pub async fn list_server_objects(client: &Client, catalog: Catalog) -> Result<Vec<ServerObject>> {
     let with_location = match catalog {
         Catalog::CrateDb => CRATE_SERVER_OBJECTS_SQL.to_string(),
+        // Its users are in its own configuration, not in a catalog.
+        Catalog::GreptimeDb => return Ok(Vec::new()),
         Catalog::PostgreSql | Catalog::RisingWave | Catalog::Materialize => {
             SERVER_OBJECTS_SQL.replace("{location}", "nullif(pg_tablespace_location(oid), '')")
         }
@@ -215,7 +221,7 @@ pub async fn list_server_objects(client: &Client, catalog: Catalog) -> Result<Ve
                 objects.push(server_object(row)?);
             }
         }
-        Catalog::PostgreSql | Catalog::RisingWave | Catalog::CrateDb => {}
+        Catalog::PostgreSql | Catalog::RisingWave | Catalog::CrateDb | Catalog::GreptimeDb => {}
     }
     Ok(objects)
 }
@@ -263,7 +269,9 @@ pub async fn server_object_definition(
         || DriverError::Other("this engine has no definitions for objects outside a schema".into());
     match catalog {
         Catalog::Materialize => {}
-        Catalog::PostgreSql | Catalog::RisingWave | Catalog::CrateDb => return Err(none()),
+        Catalog::PostgreSql | Catalog::RisingWave | Catalog::CrateDb | Catalog::GreptimeDb => {
+            return Err(none());
+        }
     }
     let missing = || DriverError::Other(format!("{} does not exist", object.name));
     match object.kind {
@@ -551,6 +559,12 @@ pub async fn object_definition(
         (Catalog::CrateDb, _) => {
             return Err(DriverError::Other(format!(
                 "CrateDB has no {:?} objects",
+                object.kind
+            )));
+        }
+        (Catalog::GreptimeDb, _) => {
+            return Err(DriverError::Other(format!(
+                "GreptimeDB has no {:?} objects",
                 object.kind
             )));
         }

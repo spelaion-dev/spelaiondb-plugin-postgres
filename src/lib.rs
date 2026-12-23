@@ -7,6 +7,7 @@
 mod ddl;
 mod decode;
 mod execution;
+mod greptime;
 use spelaion_dialect::postgres as dialect;
 mod introspect;
 mod objects;
@@ -404,7 +405,8 @@ impl Connection for PgConnection {
             introspect::Catalog::PostgreSql => introspect::list_databases(&self.client).await,
             introspect::Catalog::RisingWave
             | introspect::Catalog::Materialize
-            | introspect::Catalog::CrateDb => Err(DriverError::Other(
+            | introspect::Catalog::CrateDb
+            | introspect::Catalog::GreptimeDb => Err(DriverError::Other(
                 "listing databases is not supported on this server".into(),
             )),
         }
@@ -412,7 +414,7 @@ impl Connection for PgConnection {
 
     async fn list_schemas(&self) -> Result<Vec<SchemaInfo>> {
         let _permit = self.lock_sql().await?;
-        introspect::list_schemas(&self.client, &LikeFilter::default()).await
+        introspect::list_schemas(&self.client, self.catalog().await?, &LikeFilter::default()).await
     }
 
     async fn list_objects(&self, schema: &str) -> Result<Vec<ObjectInfo>> {
@@ -429,7 +431,9 @@ impl Connection for PgConnection {
     // Narrowed in the catalog query, then matched exactly (ADR-025).
     async fn list_schemas_matching(&self, filter: &NameFilter) -> Result<Vec<SchemaInfo>> {
         let _permit = self.lock_sql().await?;
-        let mut schemas = introspect::list_schemas(&self.client, &filter.server_side()).await?;
+        let mut schemas =
+            introspect::list_schemas(&self.client, self.catalog().await?, &filter.server_side())
+                .await?;
         schemas.retain(|s| filter.matches(&s.name));
         Ok(schemas)
     }
@@ -475,7 +479,7 @@ impl Connection for PgConnection {
 
     async fn list_columns(&self, schema: &str) -> Result<Vec<SchemaColumn>> {
         let _permit = self.lock_sql().await?;
-        introspect::list_columns(&self.client, schema).await
+        introspect::list_columns(&self.client, self.catalog().await?, schema).await
     }
 
     async fn describe_tables(&self, schema: &str) -> Result<Option<Vec<TableInfo>>> {
