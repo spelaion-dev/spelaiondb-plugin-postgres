@@ -10,6 +10,9 @@
 #
 # PgBouncer in transaction mode in front of `postgres` (SpelaionDB's SDB-396), on
 # 127.0.0.1:16432 (SPELAION_TEST_PGBOUNCER): see `pgbouncer/pgbouncer.ini`.
+#
+# GreptimeDB's PostgreSQL port (SpelaionDB's SDB-752), on 127.0.0.1:14003
+# (SPELAION_TEST_GREPTIME).
 name: spelaiondb-plugin-postgres-test
 
 services:
@@ -68,3 +71,14 @@ services:
       test: ["CMD", "curl", "-fs", "http://localhost:8080/health?ready=1"]
       interval: 2s
       retries: 60
+
+  greptime:
+    image: greptime/greptimedb:v1.3.1
+    mem_limit: 1g
+    command: [standalone, start, --postgres-addr, 0.0.0.0:4003]
+    ports:
+      - "127.0.0.1:14003:4003"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:4000/health"]
+      interval: 2s
+      retries: 30

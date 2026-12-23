@@ -7,7 +7,7 @@ use spelaion_driver_api::{DriverError, Result, terminated};
 use tokio_postgres::Client;
 
 use crate::introspect::{Catalog, RELATION};
-use crate::map_error;
+use crate::{greptime, map_error};
 
 pub async fn relation_definition(
     client: &Client,
@@ -20,6 +20,7 @@ pub async fn relation_definition(
         Catalog::RisingWave => risingwave_definition(client, schema, name).await,
         Catalog::Materialize => materialize_definition(client, schema, name).await,
         Catalog::CrateDb => crate_definition(client, schema, name).await,
+        Catalog::GreptimeDb => greptime::definition(client, schema, name).await,
     }
 }
 
