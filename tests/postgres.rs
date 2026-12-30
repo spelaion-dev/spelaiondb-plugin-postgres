@@ -389,6 +389,76 @@ async fn cancel_stops_queries_starting_or_running_without_tls() {
     check_early_and_running_cancel(&*conn).await;
 }
 
+/// The way to the test server through a local port: the first connection is the session's, and
+/// every later one is a cancel request, which is counted, read and closed without reaching the
+/// server. To the driver this is a server that takes the request and does not stop the query.
+async fn proxy_that_drops_cancels() -> Option<(u16, std::sync::Arc<std::sync::atomic::AtomicUsize>)>
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+
+    let (host, port) = test_addr()?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let local = listener.local_addr().unwrap().port();
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = requests.clone();
+    tokio::spawn(async move {
+        let (mut session, _) = listener.accept().await.unwrap();
+        let mut server = tokio::net::TcpStream::connect((host.as_str(), port))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut session, &mut server).await;
+        });
+        loop {
+            let (mut cancel, _) = listener.accept().await.unwrap();
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = cancel.read(&mut [0; 64]).await;
+        }
+    });
+    Some((local, requests))
+}
+
+/// SDB-852: a server that did not stop the query got a new connection every 20 ms.
+#[tokio::test]
+async fn a_server_that_does_not_stop_the_query_is_asked_a_few_times() {
+    use std::sync::atomic::Ordering;
+
+    let Some((port, requests)) = proxy_that_drops_cancels().await else {
+        return;
+    };
+    let conn = PostgresDriver
+        .connect(&ConnectParams {
+            host: "127.0.0.1".into(),
+            port,
+            user: "spelaion".into(),
+            password: Some(Secret::new("spelaion")),
+            database: "spelaion".into(),
+            tls: TlsMode::Disable,
+            ..Default::default()
+        })
+        .await
+        .expect("connecting through the proxy");
+    let cancel = conn.cancel_handle();
+    let (_, ack) = tokio::join!(run(&*conn, "select pg_sleep(4)"), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel().await
+    });
+    ack.unwrap();
+    // The wait for the next request ends with the query: it holds nothing back.
+    let next = std::time::Instant::now();
+    assert_eq!(first_row(&*conn, "select 1 as next").await[0].3, "1");
+    assert!(
+        next.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        next.elapsed()
+    );
+    let asked = requests.load(Ordering::SeqCst);
+    assert!((2..=5).contains(&asked), "asked {asked} times");
+}
+
 async fn check_early_and_running_cancel(conn: &dyn Connection) {
     use std::task::Poll;
 

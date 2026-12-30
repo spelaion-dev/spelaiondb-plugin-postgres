@@ -742,8 +742,9 @@ const CANCEL_CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 #[async_trait]
 impl CancelHandle for PgCancel {
-    /// Report the first request's outcome to the caller. Retries outlive this future,
-    /// and keep the execution permit until the last request is acknowledged.
+    /// Report the first request's outcome to the caller. The next ones, a few and further and
+    /// further apart ([`execution::ASK_AGAIN_AFTER`]), outlive this future, and keep the
+    /// execution permit until the last request is acknowledged.
     async fn cancel(&self) -> Result<()> {
         let Some(active) = self.order.cancel() else {
             return Ok(());
@@ -752,6 +753,7 @@ impl CancelHandle for PgCancel {
         let (sender, reply) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let mut reply = Some(sender);
+            let mut again = execution::ASK_AGAIN_AFTER.into_iter();
             while !active.finished() {
                 let result = cancel.send_request().await;
                 let failed = result.is_err();
@@ -767,9 +769,11 @@ impl CancelHandle for PgCancel {
                 if failed {
                     return;
                 }
-                if !active.finished() {
-                    tokio::time::sleep(RETRY_CANCEL_EVERY).await;
-                }
+                let Some(wait) = again.next() else {
+                    active.stop_asking();
+                    return;
+                };
+                active.ended_within(wait).await;
             }
             if let Some(reply) = reply {
                 let _ = reply.send(Ok(()));
@@ -780,8 +784,6 @@ impl CancelHandle for PgCancel {
             .map_err(|_| DriverError::Connection("the cancel task stopped".into()))?
     }
 }
-
-const RETRY_CANCEL_EVERY: Duration = Duration::from_millis(20);
 
 impl PgCancel {
     /// The server closes the cancel connection after signalling the backend (SDB-266).
