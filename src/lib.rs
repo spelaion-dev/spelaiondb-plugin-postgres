@@ -742,9 +742,9 @@ const CANCEL_CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 #[async_trait]
 impl CancelHandle for PgCancel {
-    /// Report the first request's outcome to the caller. The next ones, a few and further and
-    /// further apart ([`execution::ASK_AGAIN_AFTER`]), outlive this future, and keep the
-    /// execution permit until the last request is acknowledged.
+    /// Report the first request's outcome to the caller. The next ones, further and
+    /// further apart ([`execution::waits`]) until the statement ends, outlive this future, and
+    /// keep the execution permit until the last request is acknowledged.
     async fn cancel(&self) -> Result<()> {
         let Some(active) = self.order.cancel() else {
             return Ok(());
@@ -753,7 +753,7 @@ impl CancelHandle for PgCancel {
         let (sender, reply) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let mut reply = Some(sender);
-            let mut again = execution::ASK_AGAIN_AFTER.into_iter();
+            let mut again = execution::waits();
             while !active.finished() {
                 let result = cancel.send_request().await;
                 let failed = result.is_err();
@@ -769,11 +769,9 @@ impl CancelHandle for PgCancel {
                 if failed {
                     return;
                 }
-                let Some(wait) = again.next() else {
-                    active.stop_asking();
-                    return;
-                };
-                active.ended_within(wait).await;
+                if let Some(wait) = again.next() {
+                    active.ended_within(wait).await;
+                }
             }
             if let Some(reply) = reply {
                 let _ = reply.send(Ok(()));

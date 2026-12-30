@@ -390,10 +390,11 @@ async fn cancel_stops_queries_starting_or_running_without_tls() {
 }
 
 /// The way to the test server through a local port: the first connection is the session's, and
-/// every later one is a cancel request, which is counted, read and closed without reaching the
-/// server. To the driver this is a server that takes the request and does not stop the query.
-async fn proxy_that_drops_cancels() -> Option<(u16, std::sync::Arc<std::sync::atomic::AtomicUsize>)>
-{
+/// every later one is a cancel request. The first `dropped` are counted, read and closed without
+/// reaching the server: to the driver, a server that takes the request and does not stop the query.
+async fn proxy_that_drops_cancels(
+    dropped: usize,
+) -> Option<(u16, std::sync::Arc<std::sync::atomic::AtomicUsize>)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncReadExt;
 
@@ -414,8 +415,14 @@ async fn proxy_that_drops_cancels() -> Option<(u16, std::sync::Arc<std::sync::at
         });
         loop {
             let (mut cancel, _) = listener.accept().await.unwrap();
-            counted.fetch_add(1, Ordering::SeqCst);
-            let _ = cancel.read(&mut [0; 64]).await;
+            if counted.fetch_add(1, Ordering::SeqCst) < dropped {
+                let _ = cancel.read(&mut [0; 64]).await;
+                continue;
+            }
+            let mut server = tokio::net::TcpStream::connect((host.as_str(), port))
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut cancel, &mut server).await;
         }
     });
     Some((local, requests))
@@ -426,21 +433,10 @@ async fn proxy_that_drops_cancels() -> Option<(u16, std::sync::Arc<std::sync::at
 async fn a_server_that_does_not_stop_the_query_is_asked_a_few_times() {
     use std::sync::atomic::Ordering;
 
-    let Some((port, requests)) = proxy_that_drops_cancels().await else {
+    let Some((port, requests)) = proxy_that_drops_cancels(usize::MAX).await else {
         return;
     };
-    let conn = PostgresDriver
-        .connect(&ConnectParams {
-            host: "127.0.0.1".into(),
-            port,
-            user: "spelaion".into(),
-            password: Some(Secret::new("spelaion")),
-            database: "spelaion".into(),
-            tls: TlsMode::Disable,
-            ..Default::default()
-        })
-        .await
-        .expect("connecting through the proxy");
+    let conn = connect_locally(port).await;
     let cancel = conn.cancel_handle();
     let (_, ack) = tokio::join!(run(&*conn, "select pg_sleep(4)"), async {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -457,6 +453,45 @@ async fn a_server_that_does_not_stop_the_query_is_asked_a_few_times() {
     );
     let asked = requests.load(Ordering::SeqCst);
     assert!((2..=5).contains(&asked), "asked {asked} times");
+}
+
+async fn connect_locally(port: u16) -> Box<dyn Connection> {
+    PostgresDriver
+        .connect(&ConnectParams {
+            host: "127.0.0.1".into(),
+            port,
+            user: "spelaion".into(),
+            password: Some(Secret::new("spelaion")),
+            database: "spelaion".into(),
+            tls: TlsMode::Disable,
+            ..Default::default()
+        })
+        .await
+        .expect("connecting through the proxy")
+}
+
+/// SDB-856: after the first six requests nobody asked again, and the query ran to its end.
+#[tokio::test]
+async fn a_query_the_first_requests_did_not_stop_is_stopped_later() {
+    use std::sync::atomic::Ordering;
+
+    let Some((port, requests)) = proxy_that_drops_cancels(6).await else {
+        return;
+    };
+    let conn = connect_locally(port).await;
+    let cancel = conn.cancel_handle();
+    let started = std::time::Instant::now();
+    let (outcome, ack) = tokio::join!(run(&*conn, "select pg_sleep(40)"), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel().await
+    });
+    ack.unwrap();
+    assert!(
+        matches!(outcome, Err(DriverError::Cancelled)),
+        "{outcome:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(requests.load(Ordering::SeqCst), 7);
 }
 
 async fn check_early_and_running_cancel(conn: &dyn Connection) {
