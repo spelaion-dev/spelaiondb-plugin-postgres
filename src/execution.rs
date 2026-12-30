@@ -11,16 +11,24 @@ use spelaion_driver_api::{DriverError, Result};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use tokio_postgres::Client;
 
-/// How long a cancel waits before it asks again, each time longer. The first request can reach
-/// the server before the statement does; a server that still runs the statement after the last
-/// one is not asked again until someone cancels again (SpelaionDB's SDB-852).
-pub const ASK_AGAIN_AFTER: [Duration; 5] = [
+/// How long a cancel waits before it asks again, each time longer, then every [`THEN_EVERY`]
+/// while the statement runs. A request can reach the server before the statement does, or another
+/// server behind the same address (SpelaionDB's SDB-852 and SDB-856).
+const ASK_AGAIN_AFTER: [Duration; 5] = [
     Duration::from_millis(200),
     Duration::from_millis(400),
     Duration::from_millis(800),
     Duration::from_millis(1600),
     Duration::from_millis(3200),
 ];
+const THEN_EVERY: Duration = Duration::from_secs(5);
+
+/// The waits between one request and the next.
+pub fn waits() -> impl Iterator<Item = Duration> {
+    ASK_AGAIN_AFTER
+        .into_iter()
+        .chain(std::iter::repeat(THEN_EVERY))
+}
 
 #[derive(Default)]
 pub struct Order {
@@ -39,8 +47,6 @@ struct State {
 pub struct Active {
     _permit: OwnedMutexGuard<()>,
     cancelled: AtomicBool,
-    /// A task is asking the server to stop it.
-    asking: AtomicBool,
     finished: AtomicBool,
     ended: Notify,
 }
@@ -50,7 +56,6 @@ impl Active {
         Arc::new(Self {
             _permit: permit,
             cancelled: AtomicBool::new(false),
-            asking: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             ended: Notify::new(),
         })
@@ -66,11 +71,6 @@ impl Active {
         if !self.finished() {
             let _ = tokio::time::timeout(limit, self.ended.notified()).await;
         }
-    }
-
-    /// The task that asked has given up: another cancel may ask again.
-    pub fn stop_asking(&self) {
-        self.asking.store(false, Ordering::SeqCst);
     }
 }
 
@@ -149,8 +149,7 @@ impl Order {
         let mut state = self.state.lock().expect("execution lock poisoned");
         state.cancelled_up_to = state.submitted;
         let active = state.active.as_ref()?;
-        active.cancelled.store(true, Ordering::SeqCst);
-        if active.asking.swap(true, Ordering::SeqCst) {
+        if active.cancelled.swap(true, Ordering::SeqCst) {
             return None;
         }
         Some(active.clone())
@@ -182,7 +181,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cancel_asks_again_only_after_the_one_before_gave_up() {
+    async fn one_task_asks_and_an_end_before_its_wait_is_not_missed() {
         let order = Arc::new(Order::default());
         let permit = order.gate.clone().lock_owned().await;
         let active = Active::new(permit);
@@ -193,8 +192,6 @@ mod tests {
         };
         let asking = order.cancel().unwrap();
         assert!(order.cancel().is_none());
-        asking.stop_asking();
-        assert!(order.cancel().is_some());
         // It ended before the wait began: the wait does not last.
         drop(execution);
         tokio::time::timeout(
